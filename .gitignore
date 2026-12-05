@@ -1,0 +1,15 @@
+# 电子书文件不入库
+*.epub
+*.mobi
+*.azw3
+*.pdf
+repaired/
+fixed/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 系统文件
+.DS_Store
+Thumbs.db
