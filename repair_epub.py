@@ -37,6 +37,7 @@ import zipfile
 import zlib
 
 SIG_LOCAL = b"PK\x03\x04"
+SIG_DESC = b"PK\x07\x08"
 MIMETYPE = b"application/epub+zip"
 
 
@@ -57,6 +58,50 @@ def dos_datetime(mtime, mdate):
     return (year, month, day, hour, minute, second)
 
 
+def resolve_descriptor(data, dstart, method):
+    """解析 flag bit 3 的数据描述符（带签名 16 字节或无签名 12 字节）。
+
+    返回 (数据结束位置, 下一条目起始位置, crc, csz, usz, content, truncated)。
+    """
+    n = len(data)
+    pos = dstart
+    while True:
+        end = data.find(SIG_LOCAL, pos)
+        if end < 0:
+            break
+        for dlen in (16, 12):
+            if end - dlen < dstart:
+                continue
+            if dlen == 16 and data[end - 16:end - 12] != SIG_DESC:
+                continue
+            crc, csz, usz = struct.unpack_from("<III", data, end - dlen)
+            if csz != end - dlen - dstart:
+                continue
+            try:
+                blob = data[dstart:dstart + csz]
+                content = zlib.decompress(blob, -15) if method == 8 else blob
+            except zlib.error:
+                continue
+            if len(content) == usz and zlib.crc32(content) & 0xFFFFFFFF == crc:
+                return dstart + csz, end, crc, csz, usz, content, False
+        pos = end + 1
+
+    if method == 8:
+        decoder = zlib.decompressobj(-15)
+        try:
+            content = decoder.decompress(data[dstart:])
+        except zlib.error:
+            content = b""
+        used = n - dstart - len(decoder.unused_data)
+        rest = decoder.unused_data
+        if decoder.eof and len(rest) >= 12:
+            crc, csz, usz = struct.unpack_from("<III", rest, 0)
+            if csz == used and len(content) == usz and zlib.crc32(content) & 0xFFFFFFFF == crc:
+                return dstart + used, n, crc, csz, usz, content, False
+        return dstart + used, n, 0, 0, len(content), content, True
+    return n, n, 0, 0, n - dstart, data[dstart:], True
+
+
 def parse_entries(data):
     """顺序解析本地文件头。返回 (entries, note)，无法继续解析时停止。"""
     entries = []
@@ -75,12 +120,28 @@ def parse_entries(data):
             "dstart": dstart, "truncated": present < csz,
             "content": None, "crc_ok": False,
         }
-        if entry["truncated"]:
-            note = f"最后一个条目 '{name}' 缺少 {csz - present:,} 字节"
-            entries.append(entry)
-            break
         if flags & 0x08 and csz == 0:
-            note = f"条目 '{name}' 使用 data descriptor，无法静态解析"
+            _, next_off, crc, csz, usz, content, truncated = resolve_descriptor(
+                data, dstart, method)
+            entry.update(crc=crc, csz=csz, usz=usz, content=content,
+                         truncated=truncated,
+                         crc_ok=not truncated and zlib.crc32(content) & 0xFFFFFFFF == crc)
+            if truncated:
+                note = f"最后一个条目 '{name}' 数据被截断（本地头使用数据描述符）"
+            entries.append(entry)
+            if truncated:
+                break
+            off = next_off
+            continue
+        if entry["truncated"]:
+            if csz > present:
+                note = f"最后一个条目 '{name}' 缺少 {csz - present:,} 字节"
+            else:
+                note = f"最后一个条目 '{name}' 数据被截断"
+            try:
+                entry["content"] = zlib.decompress(data[dstart:], -15) if method == 8 else data[dstart:]
+            except zlib.error:
+                pass
             entries.append(entry)
             break
         blob = data[dstart:dstart + csz]
@@ -260,7 +321,10 @@ def _assign_anchor(write_list, by_index, target, label, used):
             continue
         opening = match.group(0).split(">", 1)[0]
         frag = _tag_id(opening)
-        if not frag:
+        if frag:
+            if frag in used:  # 该标题已被别的目录项占用，继续找下一个
+                continue
+        else:
             frag = f"epubrepair-{len(used) + 1}"
             pos = match.start() + len(opening)
             content = content[:pos] + f' id="{frag}"'.encode("utf-8") + content[pos:]
@@ -550,6 +614,33 @@ def ensure_toc(write_list):
     return write_list, f"根据 spine 生成目录 {ncx_name}（{len(chapters)} 项）"
 
 
+def ensure_container(write_list):
+    """缺少 META-INF/container.xml 时，根据唯一 OPF 自动补建。"""
+    if any(e["name"].lower().endswith("container.xml") for e, _ in write_list):
+        return write_list, None
+    opf = next((e["name"] for e, _ in write_list
+                if e["name"].lower().endswith(".opf")), None)
+    if not opf:
+        return write_list, None
+    xml = "\n".join([
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<container version="1.0" '
+        'xmlns="urn:oasis:names:tc:opendocument:xmlns:container">',
+        "  <rootfiles>",
+        f"    <rootfile full-path={quoteattr(opf)} "
+        'media-type="application/oebps-package+xml"/>',
+        "  </rootfiles>",
+        "</container>",
+        "",
+    ])
+    write_list.append(({
+        "name": "META-INF/container.xml", "method": 8, "flags": 0,
+        "mtime": 0, "mdate": 0, "crc": 0, "csz": 0, "usz": 0,
+        "truncated": False,
+    }, xml.encode("utf-8")))
+    return write_list, f"补建 META-INF/container.xml（指向 {opf}）"
+
+
 def repair(path, output_dir, keep_partial=False, patch=True, build_toc=True):
     data = open(path, "rb").read()
     entries, note = parse_entries(data)
@@ -598,11 +689,13 @@ def repair(path, output_dir, keep_partial=False, patch=True, build_toc=True):
     cleaned = []
     jump_fixes = None
     generated = None
+    container_fix = None
     if patch:
         write_list, cleaned = patch_metadata(write_list)
         write_list, jump_fixes = fix_toc_links(write_list)
         if build_toc:
             write_list, generated = ensure_toc(write_list)
+        write_list, container_fix = ensure_container(write_list)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -638,6 +731,8 @@ def repair(path, output_dir, keep_partial=False, patch=True, build_toc=True):
         print(f"  目录跳转修复: {jump_fixes}")
     if generated:
         print(f"  目录修复: {generated}")
+    if container_fix:
+        print(f"  容器修复: {container_fix}")
     if note:
         print(f"  原文件问题: {note}")
     print(f"  写入 {len(write_list)} 个完好条目，丢弃 {len(dropped)} 个:")

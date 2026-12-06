@@ -2,7 +2,7 @@
 
 Short (for the GitHub "About" field, under 350 characters):
 
-Diagnose and repair unreadable EPUBs: rebuild missing ZIP central directories, drop truncated entries, fix broken TOC links, and generate NCX tables of contents. Pure Python 3, no dependencies.
+Diagnose and repair unreadable EPUBs: rebuild missing ZIP central directories (including data-descriptor ZIPs), drop truncated entries, fix TOC jumps, and generate NCX tables of contents. Pure Python 3, no dependencies.
 
 Longer version:
 

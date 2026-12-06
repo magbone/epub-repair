@@ -21,7 +21,53 @@ import xml.etree.ElementTree as ET
 SIG_LOCAL = b"PK\x03\x04"   # 本地文件头
 SIG_CENTRAL = b"PK\x01\x02"  # 中央目录头
 SIG_EOCD = b"PK\x05\x06"     # ZIP 结束记录
+SIG_DESC = b"PK\x07\x08"     # 带签名的数据描述符
 MIMETYPE = b"application/epub+zip"
+
+
+def resolve_descriptor(data, dstart, method):
+    """解析 flag bit 3 的数据描述符（带签名 16 字节或无签名 12 字节）。
+
+    返回 (数据结束位置, 下一条目起始位置, crc, csz, usz, content, truncated)。
+    """
+    n = len(data)
+    pos = dstart
+    while True:
+        end = data.find(SIG_LOCAL, pos)
+        if end < 0:
+            break
+        for dlen in (16, 12):
+            if end - dlen < dstart:
+                continue
+            if dlen == 16 and data[end - 16:end - 12] != SIG_DESC:
+                continue
+            crc, csz, usz = struct.unpack_from("<III", data, end - dlen)
+            if csz != end - dlen - dstart:
+                continue
+            try:
+                blob = data[dstart:dstart + csz]
+                content = zlib.decompress(blob, -15) if method == 8 else blob
+            except zlib.error:
+                continue
+            if len(content) == usz and zlib.crc32(content) & 0xFFFFFFFF == crc:
+                return dstart + csz, end, crc, csz, usz, content, False
+        pos = end + 1
+
+    # 没有下一个本地头：最后一个条目，尝试流式解压并读取其后的描述符
+    if method == 8:
+        decoder = zlib.decompressobj(-15)
+        try:
+            content = decoder.decompress(data[dstart:])
+        except zlib.error:
+            content = b""
+        used = n - dstart - len(decoder.unused_data)
+        rest = decoder.unused_data
+        if decoder.eof and len(rest) >= 12:
+            crc, csz, usz = struct.unpack_from("<III", rest, 0)
+            if csz == used and len(content) == usz and zlib.crc32(content) & 0xFFFFFFFF == crc:
+                return dstart + used, n, crc, csz, usz, content, False
+        return dstart + used, n, 0, 0, len(content), content, True
+    return n, n, 0, 0, n - dstart, data[dstart:], True
 
 
 def parse_entries(data):
@@ -35,21 +81,39 @@ def parse_entries(data):
         name_start = off + 30
         name = data[name_start:name_start + nlen].decode("utf-8", "replace")
         dstart = name_start + nlen + elen
-        present = max(0, len(data) - dstart)
-        truncated = present < csz
         entry = {
             "name": name, "method": method, "flags": flags,
             "crc": crc, "csz": csz, "usz": usz,
-            "offset": off, "dstart": dstart, "present": present,
-            "truncated": truncated, "content": None,
+            "offset": off, "dstart": dstart,
+            "present": max(0, len(data) - dstart),
+            "truncated": False, "content": None,
             "crc_ok": False, "length_ok": False,
         }
+        if flags & 0x08 and csz == 0:
+            # 本地头里没有大小：从数据描述符读取
+            _, next_off, crc, csz, usz, content, truncated = resolve_descriptor(
+                data, dstart, method)
+            entry.update(crc=crc, csz=csz, usz=usz, content=content,
+                         present=csz if not truncated else max(0, len(data) - dstart),
+                         truncated=truncated,
+                         crc_ok=not truncated and zlib.crc32(content) & 0xFFFFFFFF == crc,
+                         length_ok=not truncated and len(content) == usz)
+            if truncated:
+                note = "最后一个条目数据被截断（本地头使用数据描述符）"
+            entries.append(entry)
+            if truncated:
+                break
+            off = next_off
+            continue
+        truncated = dstart + csz > len(data)
+        entry["truncated"] = truncated
         if truncated:
             note = "最后一个条目数据被截断"
-            entries.append(entry)
-            break
-        if flags & 0x08 and csz == 0:
-            note = "条目使用了 data descriptor，无法静态解析后续内容"
+            blob = data[dstart:]
+            try:
+                entry["content"] = zlib.decompress(blob, -15) if method == 8 else blob
+            except zlib.error:
+                pass
             entries.append(entry)
             break
         blob = data[dstart:dstart + csz]
@@ -89,6 +153,10 @@ def check_epub_structure(entries):
 
     container = next((e for e in entries if e["name"].endswith("container.xml")), None)
     if container is None:
+        opfs = [e for e in entries if e["name"].lower().endswith(".opf")]
+        if len(opfs) == 1:
+            problems.append(f"缺少 META-INF/container.xml（以唯一 OPF 兜底: {opfs[0]['name']}）")
+            return problems, opfs[0]["name"]
         problems.append("缺少 META-INF/container.xml")
         return problems, None
     if container["content"] is None:
@@ -209,7 +277,8 @@ def check_toc(entries, opf_path):
             content = _direct_child(np, "content")
             src = content.get("src") if content is not None else None
             label_el = _direct_child(np, "navLabel")
-            label = _text_of(_direct_child(label_el or np, "text")) or _text_of(np)
+            text_parent = label_el if label_el is not None else np
+            label = _text_of(_direct_child(text_parent, "text")) or _text_of(np)
             toc.append((label, _resolve(e["name"], src), _fragment(src or ""),
                         "NCX", e["name"]))
 
@@ -270,15 +339,24 @@ def check_toc(entries, opf_path):
     bad_anchor = [(t[0], t[1], t[2]) for t in toc
                   if t[2] and status(t[1]) is None
                   and not _has_anchor(by_name.get(t[1]), t[2])]
-    seen, duplicates = {}, []
-    for label, target, frag, _, _ in toc:
-        key = (target, frag)
-        if key in seen:
-            duplicates.append((label, target, frag))
-        seen[key] = label
+    # NCX 与 nav 常互为镜像，跨文件比对会产生假阳性，按目录文件分别统计
+    sources = {t[4] for t in toc}
+    duplicates = []
+    for source in sources:
+        seen = set()
+        for label, target, frag, _, src in toc:
+            if src != source:
+                continue
+            key = (target, frag)
+            if key in seen:
+                duplicates.append((label, target, frag))
+            seen.add(key)
     spine_rank = {t: i for i, (_, t) in enumerate(spine_targets)}
-    ranks = [spine_rank[t[1]] for t in toc if t[1] in spine_rank]
-    out_of_order = sum(1 for a, b in zip(ranks, ranks[1:]) if b < a)
+    out_of_order = 0
+    for source in sources:
+        ranks = [spine_rank[t[1]] for t in toc
+                 if t[4] == source and t[1] in spine_rank]
+        out_of_order += sum(1 for a, b in zip(ranks, ranks[1:]) if b < a)
     covered = {t[1] for t in toc}
     uncovered = [t for _, t in spine_targets
                  if t and status(t) is None and t not in covered]
@@ -349,9 +427,12 @@ def analyze(path):
 
     truncated = [e for e in entries if e["truncated"]]
     for e in truncated:
-        print(f"  [严重] 条目 '{e['name']}' 被截断: "
-              f"应有 {e['csz']:,} 字节，实际只有 {e['present']:,} 字节，"
-              f"缺少 {e['csz'] - e['present']:,} 字节")
+        if e["csz"] > e["present"]:
+            detail = (f"应有 {e['csz']:,} 字节，实际只有 {e['present']:,} 字节，"
+                      f"缺少 {e['csz'] - e['present']:,} 字节")
+        else:
+            detail = f"本地头未记录大小，已取得 {e['present']:,} 字节，尾部不完整"
+        print(f"  [严重] 条目 '{e['name']}' 被截断: {detail}")
 
     bad_crc = [e for e in entries if e["content"] is not None and not e["crc_ok"]]
     bad_len = [e for e in entries if e["content"] is not None and not e["length_ok"]]

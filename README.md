@@ -15,6 +15,8 @@ EPUB 本质上是 ZIP 包。有些渠道下载的文件在传输结束时被截�
 
 本仓库提供两个纯 Python 标准库脚本：**先诊断，再修复**。
 
+支持两类被截断的 ZIP：普通ZIP，以及本地文件头用 `PK\x07\x08`（或无签名的 12 字节）**数据描述符**记录大小的 EPUB（部分 Calibre/阅读器导出的书）。若书里缺少 `META-INF/container.xml`，修复时也会按唯一的 OPF 自动补建。
+
 ### 文件
 
 | 文件 | 作用 |
@@ -54,10 +56,11 @@ python3 repair_epub.py book.epub --no-patch
 1. 顺序读取本地文件头，解压并校验每个条目；
 2. 丢弃被截断/损坏的条目，重新打包，由 `zipfile` 生成正确的中央目录；
 3. `mimetype` 按 EPUB 规范以 STORED 方式写入且排在第一位；
-4. 清理 OPF / NCX / nav 中所有指向不存在文件的引用；
-5. **修复目录跳转**：移除目标文件中不存在的 `#锚点`；对跳到同一位置的重复目录项，能按标题在正文中定位的就补上锚点，否则移除该误导性目录项；按 spine 顺序重排目录项；
-6. 若全书没有可用目录，则按 spine 顺序与正文标题自动生成带锚点的 `toc.ncx`，并写入 OPF 的 manifest 与 `spine toc`；
-7. 用 `testzip()`、mimetype、container.xml 和目录存在性做输出验证。
+4. 从数据描述符（含无签名格式）读取条目大小；缺少 `META-INF/container.xml` 时按唯一 OPF 自动补建；
+5. 清理 OPF / NCX / nav 中所有指向不存在文件的引用；
+6. **修复目录跳转**：移除目标文件中不存在的 `#锚点`；对跳到同一位置的重复目录项，能按标题在正文中定位的就补上锚点，否则移除该误导性目录项；按 spine 顺序重排目录项；
+7. 若全书没有可用目录，则按 spine 顺序与正文标题自动生成带锚点的 `toc.ncx`，并写入 OPF 的 manifest 与 `spine toc`；
+8. 用 `testzip()`、mimetype、container.xml 和目录存在性做输出验证。
 
 原文件不会被覆盖，输出文件名带 `_repaired` 后缀。
 
@@ -87,7 +90,7 @@ An EPUB is a ZIP archive. Some downloads are cut off before completion: the head
 
 Readers (WeChat Reading, Apple Books, Calibre, etc.) enumerate files through the central directory, so they fail at the ZIP parsing stage — `unzip -t` reports `End-of-central-directory signature not found` as well.
 
-This repository provides two dependency-free Python scripts: **diagnose first, repair second**.
+This repository provides two dependency-free Python scripts: **diagnose first, repair second**. It handles both plain ZIPs and files whose local headers store sizes in a data descriptor (signed or unsigned), and recreates a missing `META-INF/container.xml` from the sole OPF when needed.
 
 ### Files
 
@@ -128,10 +131,11 @@ What it does:
 1. Walk local file headers in order, decompress and verify each entry;
 2. Drop truncated/corrupt entries and repackage so `zipfile` writes a valid central directory;
 3. Store `mimetype` first and uncompressed, as required by the EPUB spec;
-4. Remove every dangling reference from OPF / NCX / nav documents;
-5. **Fix TOC jumps**: drop stale `#anchors`; for entries jumping to the same place, add a matching anchor in the target chapter when possible, otherwise remove the misleading duplicate entry; reorder entries to match the spine;
-6. If no usable TOC exists, generate `toc.ncx` with heading anchors from the spine and register it in the OPF manifest and `spine toc`;
-7. Verify the result with `testzip()`, mimetype, `container.xml`, and TOC presence checks.
+4. Read sizes from data descriptors (including unsigned 12-byte ones) and recreate `META-INF/container.xml` from the sole OPF when it is missing;
+5. Remove every dangling reference from OPF / NCX / nav documents;
+6. **Fix TOC jumps**: drop stale `#anchors`; for entries jumping to the same place, add a matching anchor in the target chapter when possible, otherwise remove the misleading duplicate entry; reorder entries to match the spine;
+7. If no usable TOC exists, generate `toc.ncx` with heading anchors from the spine and register it in the OPF manifest and `spine toc`;
+8. Verify the result with `testzip()`, mimetype, `container.xml`, and TOC presence checks.
 
 Original files are never overwritten; output files get a `_repaired` suffix.
 
