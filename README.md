@@ -35,6 +35,7 @@ python3 analyze_epub.py a.epub b.epub    # 分析指定文件
 - 逐条目解压、长度与 CRC32 校验，定位被截断的条目及缺失字节数
 - EPUB 容器结构：`mimetype`、`container.xml`、OPF、加密/DRM 文件
 - 章节目录：NCX 与 EPUB3 nav 条目数、章节标题、指向不存在/损坏文件的链接
+- **目录跳转校验**：`#锚点` 是否存在于目标正文、是否有多项跳转重复、目录顺序与 spine 是否一致、章节是否被目录覆盖
 - OPF spine 阅读顺序检查、正文文件统计
 - 结论：能否被标准阅读器打开
 
@@ -54,8 +55,9 @@ python3 repair_epub.py book.epub --no-patch
 2. 丢弃被截断/损坏的条目，重新打包，由 `zipfile` 生成正确的中央目录；
 3. `mimetype` 按 EPUB 规范以 STORED 方式写入且排在第一位；
 4. 清理 OPF / NCX / nav 中所有指向不存在文件的引用；
-5. 若全书没有可用目录，则按 spine 顺序与正文标题自动生成 `toc.ncx`，并写入 OPF 的 manifest 与 `spine toc`；
-6. 用 `testzip()`、mimetype、container.xml 和目录存在性做输出验证。
+5. **修复目录跳转**：移除目标文件中不存在的 `#锚点`；对跳到同一位置的重复目录项，能按标题在正文中定位的就补上锚点，否则移除该误导性目录项；按 spine 顺序重排目录项；
+6. 若全书没有可用目录，则按 spine 顺序与正文标题自动生成带锚点的 `toc.ncx`，并写入 OPF 的 manifest 与 `spine toc`；
+7. 用 `testzip()`、mimetype、container.xml 和目录存在性做输出验证。
 
 原文件不会被覆盖，输出文件名带 `_repaired` 后缀。
 
@@ -65,7 +67,7 @@ python3 repair_epub.py book.epub --no-patch
 |---|---|
 | `-o, --output-dir DIR` | 输出目录，默认 `repaired/` |
 | `--keep-partial` | 保留残缺条目中还能解压出的部分（内容不完整，慎用） |
-| `--no-toc` | 不为缺少目录的书自动生成 NCX |
+| `--no-toc` | 不修复目录跳转，也不为缺少目录的书自动生成 NCX |
 | `--no-patch` | 完全不修改 OPF / NCX / nav |
 
 ### 注意事项
@@ -107,6 +109,7 @@ It reports:
 - Per-entry decompression, size and CRC32 checks, including the exact number of missing bytes in a truncated entry
 - EPUB container structure: `mimetype`, `container.xml`, OPF, encryption/DRM files
 - Table of contents: NCX and EPUB3 nav entries, chapter titles, and links to missing/damaged files
+- **Jump validation**: whether `#anchors` exist in the target document, duplicate jump targets, TOC order vs. spine, and chapters not covered by the TOC
 - OPF spine reading order and chapter file counts
 - A verdict on whether standard readers can open the file
 
@@ -126,8 +129,9 @@ What it does:
 2. Drop truncated/corrupt entries and repackage so `zipfile` writes a valid central directory;
 3. Store `mimetype` first and uncompressed, as required by the EPUB spec;
 4. Remove every dangling reference from OPF / NCX / nav documents;
-5. If no usable TOC exists, generate `toc.ncx` from the spine and chapter headings and register it in the OPF manifest and `spine toc`;
-6. Verify the result with `testzip()`, mimetype, `container.xml`, and TOC presence checks.
+5. **Fix TOC jumps**: drop stale `#anchors`; for entries jumping to the same place, add a matching anchor in the target chapter when possible, otherwise remove the misleading duplicate entry; reorder entries to match the spine;
+6. If no usable TOC exists, generate `toc.ncx` with heading anchors from the spine and register it in the OPF manifest and `spine toc`;
+7. Verify the result with `testzip()`, mimetype, `container.xml`, and TOC presence checks.
 
 Original files are never overwritten; output files get a `_repaired` suffix.
 
@@ -137,7 +141,7 @@ Options:
 |---|---|
 | `-o, --output-dir DIR` | Output directory (default: `repaired/`) |
 | `--keep-partial` | Keep whatever can be decompressed from the truncated entry (incomplete; use with care) |
-| `--no-toc` | Do not generate an NCX for books without a TOC |
+| `--no-toc` | Do not fix TOC jumps or generate an NCX for books without a TOC |
 | `--no-patch` | Do not modify OPF / NCX / nav at all |
 
 ### Caveats

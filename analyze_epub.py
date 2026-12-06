@@ -12,6 +12,7 @@ import argparse
 import glob
 import os
 import posixpath
+import re
 import struct
 import sys
 import zlib
@@ -138,6 +139,22 @@ def _find_entry(entries, name):
                  if posixpath.normpath(e["name"]).lstrip("./") == target), None)
 
 
+def _fragment(ref):
+    """取 href/src 中的 #锚点（不含 #）。"""
+    if "#" not in ref:
+        return ""
+    return ref.split("#", 1)[1].split("?", 1)[0]
+
+
+def _has_anchor(content, frag):
+    """目标文件中是否存在 id/name 为该锚点的元素。"""
+    if not frag or content is None:
+        return True
+    text = content.decode("utf-8", "ignore")
+    pattern = rf"\b(?:id|name)\s*=\s*([\"']){re.escape(frag)}\1"
+    return bool(re.search(pattern, text, re.I))
+
+
 def check_toc(entries, opf_path):
     """检测章节目录（NCX / EPUB3 nav）与 spine，返回 (报告行, 问题列表)。"""
     lines, problems = [], []
@@ -193,7 +210,8 @@ def check_toc(entries, opf_path):
             src = content.get("src") if content is not None else None
             label_el = _direct_child(np, "navLabel")
             label = _text_of(_direct_child(label_el or np, "text")) or _text_of(np)
-            toc.append((label, _resolve(e["name"], src), "NCX", e["name"]))
+            toc.append((label, _resolve(e["name"], src), _fragment(src or ""),
+                        "NCX", e["name"]))
 
     # EPUB3 nav 文档
     for nav_id in nav_ids:
@@ -208,8 +226,9 @@ def check_toc(entries, opf_path):
             continue
         for a in nav_root.iter():
             if _localname(a.tag) == "a" and a.get("href"):
-                toc.append((_text_of(a), _resolve(nav_entry["name"], a.get("href")),
-                            "nav", nav_entry["name"]))
+                href = a.get("href")
+                toc.append((_text_of(a), _resolve(nav_entry["name"], href),
+                            _fragment(href), "nav", nav_entry["name"]))
 
     # spine 阅读顺序
     spine_targets = []
@@ -222,8 +241,8 @@ def check_toc(entries, opf_path):
 
     lines.append("章节目录检测:")
     if toc:
-        ncx_n = sum(1 for t in toc if t[2] == "NCX")
-        nav_n = sum(1 for t in toc if t[2] == "nav")
+        ncx_n = sum(1 for t in toc if t[3] == "NCX")
+        nav_n = sum(1 for t in toc if t[3] == "nav")
         kinds = " + ".join(k for k, n in (("NCX", ncx_n), ("EPUB3 nav", nav_n)) if n)
         lines.append(f"  目录类型: {kinds}，共 {len(toc)} 项")
         preview = toc[:3] + (["  ..."] if len(toc) > 6 else []) + toc[-3:] if len(toc) > 6 else toc
@@ -231,19 +250,57 @@ def check_toc(entries, opf_path):
             if isinstance(item, str):
                 lines.append("    " + item)
                 continue
-            label, target, _, _ = item
-            lines.append(f"    - {(label or '(无标题)')[:40]:42s} -> {target}")
+            label, target, frag, _, _ = item
+            suffix = "#" + frag if frag else ""
+            lines.append(f"    - {(label or '(无标题)')[:40]:42s} -> {target}{suffix}")
     else:
         lines.append("  目录类型: 未找到 NCX / nav 文档（无章节目录）")
         problems.append("缺少章节目录（NCX/nav）")
 
-    bad_toc = [(label, target, status(target)) for label, target, _, _ in toc
-               if status(target)]
+    by_name = {posixpath.normpath(e["name"]): e["content"] for e in entries}
+
+    bad_toc = [(t[0], t[1], status(t[1])) for t in toc if status(t[1])]
     if bad_toc:
         lines.append(f"  [警告] {len(bad_toc)} 个目录项指向不存在/损坏的文件:")
         for label, target, why in bad_toc[:10]:
             lines.append(f"    - {(label or '(无标题)')[:40]:42s} -> {target} ({why})")
         problems.append(f"目录中 {len(bad_toc)} 个链接指向不存在/损坏的文件")
+
+    # 跳转校验：#锚点是否存在、是否多项跳到同一位置、目录顺序、章节覆盖度
+    bad_anchor = [(t[0], t[1], t[2]) for t in toc
+                  if t[2] and status(t[1]) is None
+                  and not _has_anchor(by_name.get(t[1]), t[2])]
+    seen, duplicates = {}, []
+    for label, target, frag, _, _ in toc:
+        key = (target, frag)
+        if key in seen:
+            duplicates.append((label, target, frag))
+        seen[key] = label
+    spine_rank = {t: i for i, (_, t) in enumerate(spine_targets)}
+    ranks = [spine_rank[t[1]] for t in toc if t[1] in spine_rank]
+    out_of_order = sum(1 for a, b in zip(ranks, ranks[1:]) if b < a)
+    covered = {t[1] for t in toc}
+    uncovered = [t for _, t in spine_targets
+                 if t and status(t) is None and t not in covered]
+
+    lines.append(f"  跳转校验: 失效锚点 {len(bad_anchor)}，重复跳转 {len(duplicates)}，"
+                 f"顺序异常 {out_of_order}，未覆盖章节 {len(uncovered)}")
+    if bad_anchor:
+        lines.append("  [警告] 目录项指向不存在的锚点:")
+        for label, target, frag in bad_anchor[:10]:
+            lines.append(f"    - {(label or '(无标题)')[:35]:37s} -> {target}#{frag}")
+        if len(bad_anchor) > 10:
+            lines.append(f"    ... 另有 {len(bad_anchor) - 10} 个未显示")
+        problems.append(f"{len(bad_anchor)} 个目录项锚点不存在")
+    if duplicates:
+        lines.append(f"  [警告] {len(duplicates)} 个目录项与其他项跳到同一位置（无独立锚点）")
+        problems.append(f"{len(duplicates)} 个目录项跳转位置重复")
+    if out_of_order:
+        lines.append(f"  [警告] {out_of_order} 处目录顺序与 spine 阅读顺序不一致")
+        problems.append("目录顺序与 spine 不一致")
+    if uncovered:
+        lines.append(f"  [警告] {len(uncovered)} 个章节未被目录覆盖")
+        problems.append(f"{len(uncovered)} 个章节未被目录覆盖")
 
     if spine_targets:
         bad_spine = [(i, t, status(t)) for i, t in spine_targets if status(t)]

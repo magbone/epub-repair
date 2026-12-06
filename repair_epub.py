@@ -8,8 +8,9 @@
 注意：被截断的最后一个条目无法恢复，默认丢弃；可用 --keep-partial 尽量保留
 其中还能解压出的部分（内容不完整，不推荐）。
 
-目录修复：自动清理 OPF/NCX/nav 中指向不存在文件的引用；若整本书没有目录，
-则依据 OPF spine 的章节顺序和正文标题生成 NCX 目录并注册到 OPF。
+目录修复：自动清理 OPF/NCX/nav 中指向不存在文件的引用；修复跳转（移除失效锚点、
+为重复跳转补充锚点或移除误导性重复项、按 spine 重排）；若整本书没有目录，
+则依据 OPF spine 的章节顺序和正文标题生成带锚点的 NCX 目录并注册到 OPF。
 
 仅使用 Python 标准库，不覆盖原文件。
 
@@ -197,7 +198,28 @@ def _plain_text(fragment):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
 
 
-def _chapter_title(content, fallback, book_title=""):
+def _direct(el, local):
+    return next((c for c in list(el) if _localname(c.tag) == local), None)
+
+
+def _text_of(el):
+    return "".join(el.itertext()).strip() if el is not None else ""
+
+
+def _tag_id(opening):
+    match = re.search(r'\bid\s*=\s*(["\'])(.*?)\1', opening, re.I)
+    return match.group(2) if match else ""
+
+
+def _has_anchor(content, frag):
+    if not frag or content is None:
+        return True
+    text = content.decode("utf-8", "ignore")
+    return bool(re.search(rf'\b(?:id|name)\s*=\s*(["\']){re.escape(frag)}\1', text, re.I))
+
+
+def _chapter_info(content, fallback, book_title=""):
+    """返回 (标题, 现有锚点, 可插入 id 的位置)；位置为开标签 '>' 的字节偏移。"""
     text = content.decode("utf-8", "ignore")
     for tag in ("h1", "h2", "h3", "title"):
         match = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", text, re.S | re.I)
@@ -206,20 +228,204 @@ def _chapter_title(content, fallback, book_title=""):
         title = _plain_text(match.group(1))
         # Calibre 拆分出的章节常把整本丛书名塞进 <title>，这种不算章节标题
         if title and len(title) <= 40 and title != book_title:
-            return title
+            opening = match.group(0).split(">", 1)[0]
+            return title, _tag_id(opening), match.start() + len(opening)
     # 退而求其次：取正文第一段较短的文字（如“版权信息”“楔子”）
     match = re.search(r"<p[^>]*>(.*?)</p>", text, re.S | re.I)
     if match:
         first = _plain_text(match.group(1))
         if first and len(first) <= 24:
-            return first
-    return fallback
+            opening = match.group(0).split(">", 1)[0]
+            return first, _tag_id(opening), match.start() + len(opening)
+    return fallback, "", None
+
+
+def _assign_anchor(write_list, by_index, target, label, used):
+    """在目标章节里按目录标题找一个标题元素，必要时给它加 id 并返回锚点。"""
+    idx = by_index.get(target)
+    if idx is None or not label or len(label) < 2:
+        return ""
+    entry, content = write_list[idx]
+    if not entry["name"].lower().endswith((".html", ".xhtml", ".htm")):
+        return ""
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    for match in re.finditer(r"<(h[1-6]|p|div)([^>]*)>(.*?)</\1>", text, re.S | re.I):
+        candidate = _plain_text(match.group(3))
+        if not candidate or len(candidate) < 2:
+            continue
+        if not (candidate == label or candidate in label or label in candidate):
+            continue
+        opening = match.group(0).split(">", 1)[0]
+        frag = _tag_id(opening)
+        if not frag:
+            frag = f"epubrepair-{len(used) + 1}"
+            pos = match.start() + len(opening)
+            content = content[:pos] + f' id="{frag}"'.encode("utf-8") + content[pos:]
+            write_list[idx] = (entry, content)
+        used.add(frag)
+        return frag
+    return ""
 
 
 def _fallback_title(target, index):
     stem = posixpath.splitext(posixpath.basename(target))[0]
     number = re.search(r"(\d+)$", stem)
     return f"第 {int(number.group(1))} 节" if number else (stem or f"第 {index} 节")
+
+
+def fix_toc_links(write_list):
+    """修复已有目录的跳转：失效锚点、重复跳转、目录顺序与 spine 不一致。"""
+    by_index = {posixpath.normpath(e["name"]).lstrip("./"): i
+                for i, (e, _) in enumerate(write_list)}
+    valid = set(by_index)
+    rank = {}
+    opf_idx = next((i for i, (e, _) in enumerate(write_list)
+                    if e["name"].lower().endswith(".opf")), None)
+    if opf_idx is not None:
+        try:
+            text = write_list[opf_idx][1].decode("utf-8-sig")
+            _register_namespaces(text)
+            root = ET.fromstring(text)
+            manifest = next((el for el in root.iter() if _localname(el.tag) == "manifest"), None)
+            spine = next((el for el in root.iter() if _localname(el.tag) == "spine"), None)
+            if manifest is not None and spine is not None:
+                items = {it.get("id"): it.get("href") or ""
+                         for it in list(manifest)
+                         if _localname(it.tag) == "item" and it.get("id")}
+                opf_name = write_list[opf_idx][0]["name"]
+                for i, ir in enumerate(list(spine)):
+                    if _localname(ir.tag) != "itemref":
+                        continue
+                    target = _norm_href(opf_name, items.get(ir.get("idref"), ""))
+                    if target and target not in rank:
+                        rank[target] = i
+        except Exception as exc:
+            print(f"  [警告] 无法读取 spine 用于目录排序: {exc}")
+
+    stats = {"broken": 0, "added": 0, "dropped": 0, "reordered": 0}
+    for idx, (e, content) in enumerate(write_list):
+        low = e["name"].lower()
+        is_ncx = low.endswith(".ncx")
+        is_nav = (low.endswith((".xhtml", ".html", ".htm"))
+                  and "nav" in posixpath.basename(low))
+        if not (is_ncx or is_nav) or not content:
+            continue
+        try:
+            _register_namespaces(content.decode("utf-8-sig"))
+            root = ET.fromstring(content)
+        except Exception:
+            continue
+        changed = False
+        parents = {child: parent for parent in root.iter() for child in parent}
+        used = {}
+        links = []
+        for el in root.iter():
+            if is_ncx and _localname(el.tag) == "content" and el.get("src"):
+                links.append((el, "src"))
+            elif is_nav and _localname(el.tag) == "a" and el.get("href"):
+                links.append((el, "href"))
+        for el, attr in links:
+            ref = el.get(attr)
+            base = ref.split("#", 1)[0].split("?", 1)[0]
+            frag = ref.split("#", 1)[1].split("?", 1)[0] if "#" in ref else ""
+            target = _norm_href(e["name"], base)
+            if target not in valid:
+                continue
+            if is_ncx:
+                parent = parents.get(el)
+                label_el = _direct(parent, "navLabel") if parent is not None else None
+                text_parent = label_el if label_el is not None else parent
+                label = _text_of(_direct(text_parent, "text")) if text_parent is not None else ""
+            else:
+                label = "".join(el.itertext()).strip()
+            label = _plain_text(label)
+            if frag and not _has_anchor(write_list[by_index[target]][1], frag):
+                el.set(attr, base)
+                frag = ""
+                stats["broken"] += 1
+                changed = True
+            seen = used.setdefault(target, set())
+            if frag in seen:
+                new_frag = _assign_anchor(write_list, by_index, target, label, seen)
+                if new_frag:
+                    el.set(attr, base + "#" + new_frag)
+                    frag = new_frag
+                    stats["added"] += 1
+                    changed = True
+                else:
+                    # 找不到可定位的标题：移除这个会跳到同一位置的重复目录项
+                    victim = el
+                    ancestor = parents.get(victim)
+                    while ancestor is not None:
+                        if _localname(victim.tag) in ("navPoint", "li"):
+                            break
+                        victim = ancestor
+                        ancestor = parents.get(victim)
+                    p = parents.get(victim)
+                    if p is not None:
+                        p.remove(victim)
+                        stats["dropped"] += 1
+                        changed = True
+                        continue
+            seen.add(frag)
+
+        if rank:
+            if is_ncx:
+                navmap = next((el for el in root.iter() if _localname(el.tag) == "navMap"), None)
+                if navmap is not None:
+                    points = [c for c in list(navmap) if _localname(c.tag) == "navPoint"]
+
+                    def point_key(np):
+                        content_el = _direct(np, "content")
+                        ref = (content_el.get("src") if content_el is not None else "") or ""
+                        target = _norm_href(e["name"], ref.split("#", 1)[0].split("?", 1)[0])
+                        return rank.get(target, len(rank) + 10 ** 6)
+
+                    ordered = sorted(points, key=point_key)
+                    if [id(x) for x in ordered] != [id(x) for x in points]:
+                        for np in points:
+                            navmap.remove(np)
+                        for np in ordered:
+                            navmap.append(np)
+                        stats["reordered"] += len(points)
+                        changed = True
+            else:
+                for ol in list(root.iter()):
+                    if _localname(ol.tag) != "ol":
+                        continue
+                    items = [c for c in list(ol) if _localname(c.tag) == "li"]
+
+                    def item_key(li):
+                        a = next((x for x in li.iter()
+                                  if _localname(x.tag) == "a" and x.get("href")), None)
+                        target = (_norm_href(e["name"], a.get("href").split("#", 1)[0].split("?", 1)[0])
+                                  if a is not None else None)
+                        return rank.get(target, len(rank) + 10 ** 6)
+
+                    ordered = sorted(items, key=item_key)
+                    if [id(x) for x in ordered] != [id(x) for x in items]:
+                        for li in items:
+                            ol.remove(li)
+                        for li in ordered:
+                            ol.append(li)
+                        stats["reordered"] += len(items)
+                        changed = True
+        if changed:
+            write_list[idx] = (e, _serialize(root))
+
+    parts = []
+    if stats["broken"]:
+        parts.append(f"移除失效锚点 {stats['broken']}")
+    if stats["added"]:
+        parts.append(f"补充定位锚点 {stats['added']}")
+    if stats["dropped"]:
+        parts.append(f"移除重复目录项 {stats['dropped']}")
+    if stats["reordered"]:
+        parts.append(f"按阅读顺序重排 {stats['reordered']} 项")
+    return write_list, ("；".join(parts) if parts else None)
 
 
 def ensure_toc(write_list):
@@ -262,6 +468,8 @@ def ensure_toc(write_list):
     items = {it.get("id"): it.get("href") or ""
              for it in list(manifest) if _localname(it.tag) == "item" and it.get("id")}
     valid = {posixpath.normpath(e["name"]).lstrip("./") for e, _ in write_list}
+    by_index = {posixpath.normpath(e["name"]).lstrip("./"): i
+                for i, (e, _) in enumerate(write_list)}
     by_name = {posixpath.normpath(e["name"]).lstrip("./"): c for e, c in write_list}
     title_match = re.search(r"<dc:title[^>]*>(.*?)</dc:title>", text, re.S | re.I)
     uid_match = re.search(r"<dc:identifier[^>]*>(.*?)</dc:identifier>", text, re.S | re.I)
@@ -277,7 +485,19 @@ def ensure_toc(write_list):
         if target is None or target not in valid:
             continue
         fallback = _fallback_title(target, len(chapters) + 1)
-        chapters.append((href, _chapter_title(by_name[target], fallback, book_title)))
+        title, frag, insert_pos = _chapter_info(by_name[target], fallback, book_title)
+        if insert_pos is not None and not frag:
+            frag = f"epubrepair-{len(chapters) + 1}"
+            raw = by_name[target]
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                frag = ""
+            else:
+                patched = raw[:insert_pos] + f' id="{frag}"'.encode("utf-8") + raw[insert_pos:]
+                by_name[target] = patched
+                write_list[by_index[target]] = (write_list[by_index[target]][0], patched)
+        chapters.append((href, title, frag))
     if not chapters:
         return write_list, None
 
@@ -295,11 +515,12 @@ def ensure_toc(write_list):
         f"  <docTitle><text>{escape(book_title)}</text></docTitle>",
         "  <navMap>",
     ]
-    for i, (href, label) in enumerate(chapters, 1):
+    for i, (href, label, frag) in enumerate(chapters, 1):
+        src = href + ("#" + frag if frag else "")
         lines.extend([
             f'    <navPoint id="navPoint-{i}" playOrder="{i}">',
             f"      <navLabel><text>{escape(label)}</text></navLabel>",
-            f"      <content src={quoteattr(href)}/>",
+            f"      <content src={quoteattr(src)}/>",
             "    </navPoint>",
         ])
     lines.extend(["  </navMap>", "</ncx>", ""])
@@ -375,9 +596,11 @@ def repair(path, output_dir, keep_partial=False, patch=True, build_toc=True):
     # mimetype 必须排在第一且以 STORED 方式写入
     write_list.sort(key=lambda item: 0 if item[0]["name"] == "mimetype" else 1)
     cleaned = []
+    jump_fixes = None
     generated = None
     if patch:
         write_list, cleaned = patch_metadata(write_list)
+        write_list, jump_fixes = fix_toc_links(write_list)
         if build_toc:
             write_list, generated = ensure_toc(write_list)
 
@@ -411,6 +634,8 @@ def repair(path, output_dir, keep_partial=False, patch=True, build_toc=True):
     print(f"[{'成功' if ok else '失败'}] {os.path.basename(path)}")
     for name in cleaned:
         print(f"  已清理悬空引用: {name}")
+    if jump_fixes:
+        print(f"  目录跳转修复: {jump_fixes}")
     if generated:
         print(f"  目录修复: {generated}")
     if note:
@@ -436,7 +661,7 @@ def main():
     parser.add_argument("--no-patch", action="store_true",
                         help="不修改 OPF/NCX/nav（包括清理悬空引用和生成目录）")
     parser.add_argument("--no-toc", action="store_true",
-                        help="不为缺少目录的书自动生成 NCX")
+                        help="不修复目录跳转，也不为缺少目录的书自动生成 NCX")
     args = parser.parse_args()
     files = args.inputs or sorted(glob.glob("*.epub"))
     if not files:

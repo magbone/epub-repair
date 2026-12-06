@@ -6,4 +6,4 @@ Diagnose and repair unreadable EPUBs: rebuild missing ZIP central directories, d
 
 Longer version:
 
-A dependency-free Python toolkit for EPUBs that refuse to open. Analyzes ZIP structure, CRCs, container metadata and chapter navigation to find the exact cause, then rebuilds the archive with a valid central directory, prunes dangling OPF/NCX references, and creates an NCX from the spine when no TOC exists.
+A dependency-free Python toolkit for EPUBs that refuse to open. Analyzes ZIP structure, CRCs, container metadata and chapter navigation (including TOC anchors and jump targets) to find the exact cause, then rebuilds the archive with a valid central directory, prunes dangling OPF/NCX references, fixes broken or duplicate TOC jumps, and creates an NCX from the spine when no TOC exists.
